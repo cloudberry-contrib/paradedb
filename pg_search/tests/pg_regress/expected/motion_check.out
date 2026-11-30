@@ -93,6 +93,31 @@ WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
 ERROR:  ParadeDB search queries are not supported in distributed environments with data redistribution motion nodes
 DETAIL:  a `@@@` condition would be evaluated on rows that a Motion has moved away from the segment holding their index entries
 HINT:  make each `@@@` condition filter its own table, e.g. avoid ORing conditions on different tables
+-- a plain EXPLAIN doesn't run the plan, so it may show it; EXPLAIN ANALYZE does run it
+EXPLAIN (COSTS OFF) SELECT count(*) FROM mc_authors a JOIN mc_books b ON a.id = b.author_id
+WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
+                                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                                    
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Finalize Aggregate
+   ->  Gather Motion 3:1  (slice1; segments: 3)
+         ->  Partial Aggregate
+               ->  Hash Join
+                     Hash Cond: (b.author_id = a.id)
+                     Join Filter: ((a.id @@@ '{"with_index":{"oid":44783,"query":{"parse_with_field":{"field":"bio","query_string":"science","lenient":null,"conjunction_mode":null}}}}'::paradedb.searchqueryinput) OR (b.id @@@ '{"with_index":{"oid":44784,"query":{"parse_with_field":{"field":"content","query_string":"technology","lenient":null,"conjunction_mode":null}}}}'::paradedb.searchqueryinput))
+                     ->  Redistribute Motion 3:3  (slice2; segments: 3)
+                           Hash Key: b.author_id
+                           ->  Seq Scan on mc_books b
+                     ->  Hash
+                           ->  Seq Scan on mc_authors a
+ Optimizer: Postgres query optimizer
+(12 rows)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM mc_authors a JOIN mc_books b ON a.id = b.author_id
+WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
+ERROR:  ParadeDB search queries are not supported in distributed environments with data redistribution motion nodes
+DETAIL:  a `@@@` condition would be evaluated on rows that a Motion has moved away from the segment holding their index entries
+HINT:  make each `@@@` condition filter its own table, e.g. avoid ORing conditions on different tables
 -- the filter can't be pushed below the LIMIT, so it would run on the coordinator after the Gather
 SELECT count(*) FROM (SELECT * FROM mc_books ORDER BY id LIMIT 10) s
 WHERE s.content @@@ 'technology';
