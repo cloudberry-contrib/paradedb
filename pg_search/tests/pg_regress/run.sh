@@ -27,6 +27,7 @@ env -u PGDATABASE -u PGHOST -u PGPORT -u PGUSER \
   ao_partitioned \
   heap_partitioned \
   partitioned_table_joins \
+  partitioned_analyze \
   aggregate-udf \
   aggregate \
   boost \
