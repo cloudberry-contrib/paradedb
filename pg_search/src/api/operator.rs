@@ -199,7 +199,12 @@ pub fn get_local_doc_estimate(index: pg_sys::Oid, query_json: String) -> i64 {
     };
 
     let indexrel = PgSearchRelation::with_lock(index, pg_sys::AccessShareLock as _);
-    
+
+    // Partitioned indexes have no storage of their own; the documents live in the leaf indexes.
+    if indexrel.relkind() == pg_sys::RELKIND_PARTITIONED_INDEX {
+        return 0;
+    }
+
     let reltuples = indexrel
         .heap_relation()
         .expect("indexrel should be an index")

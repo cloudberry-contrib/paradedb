@@ -775,8 +775,21 @@ impl SearchIndexReader {
     }
 
     pub fn estimate_docs(&self, total_docs: f64) -> Option<usize> {
-        debug_assert!(self.searcher.segment_readers().len() == 1, "estimate_docs(): expected an index with only one segment, which is assumed to be the largest segment by num_docs");
-        let largest_reader = self.searcher.segment_reader(0);
+        // On CBDB a segment's local shard of the index can hold no live documents (e.g. a leaf
+        // partition whose rows all hash to other segments), so `MvccSatisfies::LargestSegment`
+        // may give us zero segments even though the table-wide `reltuples` is positive.  There is
+        // then nothing here to match.
+        let Some(largest_reader) = self
+            .searcher
+            .segment_readers()
+            .iter()
+            .max_by_key(|reader| reader.num_docs())
+        else {
+            return Some(0);
+        };
+        if largest_reader.num_docs() == 0 {
+            return Some(0);
+        }
         let weight = self.weight();
         let mut scorer = weight
             .scorer(largest_reader, 1.0)
