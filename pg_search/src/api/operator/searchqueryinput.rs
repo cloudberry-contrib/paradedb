@@ -164,12 +164,8 @@ pub fn search_with_query_input(
 
         // optimize the case where the user asked for literally every matching document to avoid
         // making a copy of every primary key in ram
-        {
-            let is_paradedb_all = matches!(&search_query_input, SearchQueryInput::WithIndex { query, .. } if matches!(query.as_ref(), &SearchQueryInput::All))
-                || matches!(&search_query_input, SearchQueryInput::All);
-            if is_paradedb_all {
-                return (element_oid, CacheEntry::All);
-            }
+        if search_query_input.is_all() {
+            return (element_oid, CacheEntry::All);
         }
 
         let index_oid = search_query_input
