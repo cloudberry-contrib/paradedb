@@ -225,6 +225,15 @@ impl SearchQueryInput {
         }
     }
 
+    /// Is this literally `paradedb.all()`, which `@@@` answers without consulting the index?
+    pub fn is_all(&self) -> bool {
+        match self {
+            SearchQueryInput::All => true,
+            SearchQueryInput::WithIndex { query, .. } => matches!(query.as_ref(), SearchQueryInput::All),
+            _ => false,
+        }
+    }
+
     pub fn need_scores(&self) -> bool {
         match self {
             SearchQueryInput::Boolean {

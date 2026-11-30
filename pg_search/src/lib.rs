@@ -28,6 +28,7 @@ pub mod gucs;
 pub mod parallel_worker;
 
 use self::postgres::customscan;
+use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::*;
 
 // 规划器钩子静态变量
@@ -170,7 +171,7 @@ unsafe extern "C-unwind" fn pg_search_planner_hook(
         pg_sys::standard_planner(parse, query_string, cursor_options, bound_params, optimizer_options)
     };
 
-    // Check for motion nodes and report error if found (skip only for EXPLAIN without ANALYZE)
+    // Reject `@@@` evaluated on rows moved by a Motion (skip only for EXPLAIN without ANALYZE)
     if !should_skip_motion_check(parse) {
         check_for_motion_nodes(planned_stmt);
     }
@@ -195,7 +196,7 @@ unsafe extern "C-unwind" fn pg_search_planner_hook(
         pg_sys::standard_planner(parse, query_string, cursor_options, bound_params)
     };
 
-    // Check for motion nodes and report error if found (skip only for EXPLAIN without ANALYZE)
+    // Reject `@@@` evaluated on rows moved by a Motion (skip only for EXPLAIN without ANALYZE)
     if !should_skip_motion_check(parse) {
         check_for_motion_nodes(planned_stmt);
     }
@@ -203,14 +204,241 @@ unsafe extern "C-unwind" fn pg_search_planner_hook(
     planned_stmt
 }
 
-/// Check execution plan for motion nodes and report error if found
+/// Reject a plan that evaluates a `@@@` condition on rows that a Motion has moved.
+///
+/// Outside of our custom scan, `@@@` runs `paradedb.search_with_query_input()`, which tests the
+/// row's key field against the matches in the *local* segment's index.  That only works while the
+/// row is still on the segment that stores it.  After a Motion -- including a Gather to the
+/// coordinator, whose index is empty -- the lookup silently misses and rows are dropped.
+///
+/// Plans that move rows only after the search (e.g. a GROUP BY or JOIN on top of a ParadeDB scan)
+/// are fine, and so are queries that don't use pg_search at all.
 unsafe fn check_for_motion_nodes(planned_stmt: *mut pg_sys::PlannedStmt) {
     if planned_stmt.is_null() || (*planned_stmt).planTree.is_null() {
         return;
     }
 
-    // Traverse execution plan tree to detect motion nodes
-    walk_plan_tree((*planned_stmt).planTree, &mut |node| check_motion_node(node));
+    let check = MotionCheck::new(planned_stmt);
+    if !plan_roots(planned_stmt).into_iter().any(|root| check.has_motion(root)) {
+        return;
+    }
+
+    // pg_search can be preloaded without being installed in this database
+    if pg_sys::get_namespace_oid(c"paradedb".as_ptr(), true) == pg_sys::Oid::INVALID {
+        return;
+    }
+
+    // SubPlans and InitPlans are reached through the nodes that run them.  A key that is still an
+    // unresolved PARAM_EXEC up here is not a row of this query, so there's nothing to check.
+    check.check_plan(
+        (*planned_stmt).planTree,
+        crate::api::operator::anyelement_query_input_procoid(),
+    );
+}
+
+/// The key field of a `@@@` evaluated by some plan node.
+enum SearchKey {
+    /// An expression in terms of the evaluating node's own inputs.
+    Expr(*mut pg_sys::Node),
+    /// A PARAM_EXEC param that a NestLoop or SubPlan further up sets from one of its rows.
+    Param(i32),
+}
+
+struct MotionCheck {
+    stmt: *mut pg_sys::PlannedStmt,
+    /// ShareInputScan producers by share_id; consumers have no subtree of their own.
+    share_producers: std::collections::HashMap<i32, *mut pg_sys::Plan>,
+}
+
+impl MotionCheck {
+    unsafe fn new(stmt: *mut pg_sys::PlannedStmt) -> Self {
+        let mut share_producers = std::collections::HashMap::new();
+        for root in plan_roots(stmt) {
+            walk_plan_tree(root, &mut |node| {
+                if (*node).type_ == pg_sys::NodeTag::T_ShareInputScan && !(*node).lefttree.is_null() {
+                    let share_id = (*node.cast::<pg_sys::ShareInputScan>()).share_id;
+                    share_producers.insert(share_id, node);
+                }
+            });
+        }
+        Self { stmt, share_producers }
+    }
+
+    /// Have the rows coming out of `plan` passed through a Motion?
+    unsafe fn has_motion(&self, plan: *mut pg_sys::Plan) -> bool {
+        if plan.is_null() {
+            return false;
+        }
+        match (*plan).type_ {
+            pg_sys::NodeTag::T_Motion => true,
+            pg_sys::NodeTag::T_ShareInputScan if (*plan).lefttree.is_null() => {
+                let share_id = (*plan.cast::<pg_sys::ShareInputScan>()).share_id;
+                self.share_producers
+                    .get(&share_id)
+                    .is_some_and(|&producer| self.has_motion(producer))
+            }
+            _ => plan_children(plan).into_iter().any(|child| self.has_motion(child)),
+        }
+    }
+
+    unsafe fn subplan_root(&self, subplan: *mut pg_sys::SubPlan) -> *mut pg_sys::Plan {
+        PgList::<pg_sys::Plan>::from_pg((*self.stmt).subplans)
+            .get_ptr((*subplan).plan_id as usize - 1)
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Check `plan`, its children and the subplans it runs.  Returns the PARAM_EXEC params used as
+    /// `@@@` keys below `plan` that are set further up.
+    unsafe fn check_plan(&self, plan: *mut pg_sys::Plan, search_procoid: pg_sys::Oid) -> Vec<i32> {
+        if plan.is_null() {
+            return Vec::new();
+        }
+
+        let mut pending = Vec::new();
+        for child in plan_children(plan) {
+            pending.extend(self.check_plan(child, search_procoid));
+        }
+
+        // InitPlans take no parameters from this query level
+        for init_plan in PgList::<pg_sys::SubPlan>::from_pg((*plan).initPlan).iter_ptr() {
+            self.check_plan(self.subplan_root(init_plan), search_procoid);
+        }
+
+        for key in self.search_keys(plan, search_procoid) {
+            match key {
+                SearchKey::Expr(expr) => self.check_key(plan, expr),
+                SearchKey::Param(paramid) => pending.push(paramid),
+            }
+        }
+
+        // A NestLoop passes values from its outer row down to the inner side
+        if (*plan).type_ == pg_sys::NodeTag::T_NestLoop {
+            let nest_loop = plan.cast::<pg_sys::NestLoop>();
+            for param in PgList::<pg_sys::NestLoopParam>::from_pg((*nest_loop).nestParams).iter_ptr() {
+                if pending.contains(&(*param).paramno) {
+                    pending.retain(|&paramid| paramid != (*param).paramno);
+                    self.check_key(plan, (*param).paramval.cast());
+                }
+            }
+        }
+
+        pending
+    }
+
+    /// Error out if the row supplying the `@@@` key `expr`, evaluated by `plan`, has been moved.
+    unsafe fn check_key(&self, plan: *mut pg_sys::Plan, mut expr: *mut pg_sys::Node) {
+        while let Some(relabel) = nodecast!(RelabelType, T_RelabelType, expr) {
+            expr = (*relabel).arg.cast();
+        }
+
+        // Above the scan level, a key column refers to the output of the outer or inner child.
+        // Otherwise (a scan, or a key we can't attribute) any child may have supplied the row.
+        let moved = match nodecast!(Var, T_Var, expr).map(|var| (*var).varno as u32) {
+            Some(pg_sys::OUTER_VAR) => self.has_motion((*plan).lefttree),
+            Some(pg_sys::INNER_VAR) => self.has_motion((*plan).righttree),
+            _ => plan_children(plan).into_iter().any(|child| self.has_motion(child)),
+        };
+        if moved {
+            ErrorReport::new(
+                PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+                "ParadeDB search queries are not supported in distributed environments with data redistribution motion nodes",
+                function_name!(),
+            )
+            .set_detail("a `@@@` condition would be evaluated on rows that a Motion has moved away from the segment holding their index entries")
+            .set_hint("make each `@@@` condition filter its own table, e.g. avoid ORing conditions on different tables")
+            .report(PgLogLevel::ERROR);
+        }
+    }
+
+    /// The keys of every `@@@` that `plan` evaluates itself, including those inside the SubPlans
+    /// it runs whose key is one of the SubPlan's arguments.
+    unsafe fn search_keys(&self, plan: *mut pg_sys::Plan, search_procoid: pg_sys::Oid) -> Vec<SearchKey> {
+        struct Data<'a> {
+            check: &'a MotionCheck,
+            search_procoid: pg_sys::Oid,
+            keys: Vec<SearchKey>,
+        }
+
+        #[pg_guard]
+        unsafe extern "C-unwind" fn walker(
+            node: *mut pg_sys::Node,
+            data: *mut core::ffi::c_void,
+        ) -> bool {
+            if node.is_null() {
+                return false;
+            }
+
+            let data = &mut *data.cast::<Data>();
+            let call = if let Some(opexpr) = nodecast!(OpExpr, T_OpExpr, node) {
+                Some(((*opexpr).opfuncid, (*opexpr).args))
+            } else {
+                nodecast!(FuncExpr, T_FuncExpr, node).map(|funcexpr| ((*funcexpr).funcid, (*funcexpr).args))
+            };
+            if let Some((funcid, args)) = call {
+                let args = PgList::<pg_sys::Node>::from_pg(args);
+                if funcid == data.search_procoid && !matches_everything(args.get_ptr(1)) {
+                    if let Some(arg) = args.get_ptr(0) {
+                        data.keys.push(match nodecast!(Param, T_Param, arg) {
+                            Some(param) if (*param).paramkind == pg_sys::ParamKind::PARAM_EXEC => {
+                                SearchKey::Param((*param).paramid)
+                            }
+                            _ => SearchKey::Expr(arg),
+                        });
+                    }
+                }
+            } else if let Some(subplan) = nodecast!(SubPlan, T_SubPlan, node) {
+                // the SubPlan runs here, binding its parameters from this node's row
+                let par_params = PgList::<core::ffi::c_void>::from_pg((*subplan).parParam);
+                let args = PgList::<pg_sys::Node>::from_pg((*subplan).args);
+                let root = data.check.subplan_root(subplan);
+                for paramid in data.check.check_plan(root, data.search_procoid) {
+                    match par_params.iter_int().position(|par_param| par_param == paramid) {
+                        Some(i) => data.keys.extend(args.get_ptr(i).map(SearchKey::Expr)),
+                        None => data.keys.push(SearchKey::Param(paramid)),
+                    }
+                }
+            }
+
+            pg_sys::expression_tree_walker(node, Some(walker), (data as *mut Data).cast())
+        }
+
+        let mut exprs = vec![(*plan).qual, (*plan).targetlist];
+        match (*plan).type_ {
+            pg_sys::NodeTag::T_NestLoop | pg_sys::NodeTag::T_MergeJoin | pg_sys::NodeTag::T_HashJoin => {
+                exprs.push((*plan.cast::<pg_sys::Join>()).joinqual);
+            }
+            pg_sys::NodeTag::T_Result => {
+                exprs.push((*plan.cast::<pg_sys::Result>()).resconstantqual.cast());
+            }
+            _ => {}
+        }
+
+        let mut data = Data {
+            check: self,
+            search_procoid,
+            keys: Vec::new(),
+        };
+        for expr in exprs {
+            walker(expr.cast(), (&mut data as *mut Data).cast());
+        }
+        data.keys
+    }
+}
+
+/// The main plan tree followed by the plans of all SubPlans and InitPlans.
+unsafe fn plan_roots(stmt: *mut pg_sys::PlannedStmt) -> Vec<*mut pg_sys::Plan> {
+    let mut roots = vec![(*stmt).planTree];
+    roots.extend(PgList::<pg_sys::Plan>::from_pg((*stmt).subplans).iter_ptr());
+    roots
+}
+
+/// `@@@ paradedb.all()` is answered without consulting the index, so it is safe anywhere.
+unsafe fn matches_everything(query: Option<*mut pg_sys::Node>) -> bool {
+    let Some(query) = query.and_then(|query| nodecast!(Const, T_Const, query)) else {
+        return false;
+    };
+    crate::query::SearchQueryInput::from_datum((*query).constvalue, (*query).constisnull)
+        .is_some_and(|query| query.is_all())
 }
 
 /// Helper function to traverse plan tree
@@ -224,72 +452,38 @@ unsafe fn walk_plan_tree(
 
     visitor(plan_node);
 
-    // Recursively visit child nodes
-    walk_plan_tree((*plan_node).lefttree, visitor);
-    walk_plan_tree((*plan_node).righttree, visitor);
+    for child in plan_children(plan_node) {
+        walk_plan_tree(child, visitor);
+    }
+}
+
+unsafe fn plan_children(plan_node: *mut pg_sys::Plan) -> Vec<*mut pg_sys::Plan> {
+    let mut children = vec![(*plan_node).lefttree, (*plan_node).righttree];
 
     // Handle child nodes of other plan node types
-    match (*plan_node).type_ {
-        pg_sys::NodeTag::T_Append => {
-            let append_plan = plan_node as *mut pg_sys::Append;
-            let subplans = PgList::<pg_sys::Plan>::from_pg((*append_plan).appendplans);
-            for subplan in subplans.iter_ptr() {
-                walk_plan_tree(subplan, visitor);
-            }
-        }
+    let child_list = match (*plan_node).type_ {
+        pg_sys::NodeTag::T_Append => (*plan_node.cast::<pg_sys::Append>()).appendplans,
+        pg_sys::NodeTag::T_MergeAppend => (*plan_node.cast::<pg_sys::MergeAppend>()).mergeplans,
+        pg_sys::NodeTag::T_BitmapAnd => (*plan_node.cast::<pg_sys::BitmapAnd>()).bitmapplans,
+        pg_sys::NodeTag::T_BitmapOr => (*plan_node.cast::<pg_sys::BitmapOr>()).bitmapplans,
+        pg_sys::NodeTag::T_CustomScan => (*plan_node.cast::<pg_sys::CustomScan>()).custom_plans,
+        pg_sys::NodeTag::T_Sequence => (*plan_node.cast::<pg_sys::Sequence>()).subplans,
         pg_sys::NodeTag::T_SubqueryScan => {
-            let subquery_plan = plan_node as *mut pg_sys::SubqueryScan;
-            walk_plan_tree((*subquery_plan).subplan, visitor);
+            children.push((*plan_node.cast::<pg_sys::SubqueryScan>()).subplan);
+            std::ptr::null_mut()
         }
-        _ => {
-            // Other node types don't need special handling for now
-        }
-    }
+        _ => std::ptr::null_mut(),
+    };
+    children.extend(PgList::<pg_sys::Plan>::from_pg(child_list).iter_ptr());
+
+    children.retain(|child| !child.is_null());
+    children
 }
 
-/// Check if plan node is a motion node and report error if found
-unsafe fn check_motion_node(plan_node: *mut pg_sys::Plan) {
-    if plan_node.is_null() {
-        return;
-    }
-
-    // Check for Motion node type (T_Motion = 70 in CBDB)
-    if (*plan_node).type_ == pg_sys::NodeTag::T_Motion {
-        let motion_node = plan_node as *mut pg_sys::Motion;
-        let motion_type = (*motion_node).motionType;
-
-        // Allow Gather Motion types (used to collect results), but block other Motion types
-        match motion_type {
-            pg_sys::MotionType::MOTIONTYPE_GATHER |
-            pg_sys::MotionType::MOTIONTYPE_GATHER_SINGLE => {
-                // Gather Motion is allowed - it just collects results from segments
-            }
-            _ => {
-                error!("ParadeDB search queries are not supported in distributed environments with data redistribution motion nodes");
-            }
-        }
-    }
-}
-
-/// Check if motion node checking should be skipped based on EXPLAIN analysis or non-SELECT statements
+/// Check if motion node checking should be skipped based on EXPLAIN analysis
 unsafe fn should_skip_motion_check(parse: *mut pg_sys::Query) -> bool {
     if parse.is_null() {
         return false;
-    }
-
-    // Skip motion check for non-SELECT DML operations - only SELECT needs motion node checking
-    match (*parse).commandType {
-        pg_sys::CmdType::CMD_INSERT |
-        pg_sys::CmdType::CMD_UPDATE |
-        pg_sys::CmdType::CMD_DELETE => {
-            return true;
-        }
-        pg_sys::CmdType::CMD_SELECT => {
-            // SELECT statements need motion node checking, continue with other checks
-        }
-        _ => {
-            // Continue with other checks for non-DML commands
-        }
     }
 
     // Check if this is a utility statement (EXPLAIN is a utility statement)
