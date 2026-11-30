@@ -51,8 +51,24 @@ pub unsafe fn find_var_relation(
     pg_sys::AttrNumber,
     Option<PgList<pg_sys::TargetEntry>>,
 ) {
-    let query = (*root).parse;
-    let rte = pg_sys::rt_fetch((*var).varno as pg_sys::Index, (*query).rtable);
+    // An outer reference in a correlated subquery belongs to the range table of an enclosing
+    // query level, not to the one being planned.
+    let mut root = root;
+    for _ in 0..(*var).varlevelsup {
+        root = (*root).parent_root;
+        if root.is_null() {
+            return (pg_sys::Oid::INVALID, pg_sys::InvalidAttrNumber as i16, None);
+        }
+    }
+
+    let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*(*root).parse).rtable);
+    let Some(rte) = ((*var).varno as usize)
+        .checked_sub(1)
+        .and_then(|i| rtable.get_ptr(i))
+    else {
+        // e.g. the special varnos of an already planned expression
+        return (pg_sys::Oid::INVALID, pg_sys::InvalidAttrNumber as i16, None);
+    };
 
     match (*rte).rtekind {
         // the Var comes from a relation

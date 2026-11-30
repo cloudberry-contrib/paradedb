@@ -29,6 +29,7 @@ env -u PGDATABASE -u PGHOST -u PGPORT -u PGUSER \
   partitioned_table_joins \
   partitioned_analyze \
   motion_check \
+  outer_reference \
   aggregate-udf \
   aggregate \
   boost \
