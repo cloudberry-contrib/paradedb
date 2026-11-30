@@ -43,6 +43,13 @@ WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
 SELECT count(*) FROM mc_authors a JOIN mc_books b ON a.id = b.author_id
 WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
 
+-- a plain EXPLAIN doesn't run the plan, so it may show it; EXPLAIN ANALYZE does run it
+EXPLAIN (COSTS OFF) SELECT count(*) FROM mc_authors a JOIN mc_books b ON a.id = b.author_id
+WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM mc_authors a JOIN mc_books b ON a.id = b.author_id
+WHERE (a.bio @@@ 'science' OR b.content @@@ 'technology');
+
 -- the filter can't be pushed below the LIMIT, so it would run on the coordinator after the Gather
 SELECT count(*) FROM (SELECT * FROM mc_books ORDER BY id LIMIT 10) s
 WHERE s.content @@@ 'technology';

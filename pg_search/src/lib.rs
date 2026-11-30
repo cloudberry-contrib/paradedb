@@ -31,8 +31,7 @@ use self::postgres::customscan;
 use pgrx::pg_sys::panic::ErrorReport;
 use pgrx::*;
 
-// 规划器钩子静态变量
-static mut ORIGINAL_PLANNER_HOOK: Option<pg_sys::planner_hook_type> = None;
+static mut PREV_EXECUTOR_START_HOOK: pg_sys::ExecutorStart_hook_type = None;
 
 /// The prefix applied to tantivy fields that are actually Postgres expressions.
 pub const PG_SEARCH_PREFIX: &str = "_pg_search_";
@@ -92,8 +91,8 @@ pub unsafe extern "C-unwind" fn _PG_init() {
     customscan::register_rel_pathlist(customscan::pdbscan::PdbScan);
     customscan::register_upper_path(customscan::aggregatescan::AggregateScan);
 
-    // Install query planner hook to optimize cross-table OR conditions
-    install_planner_hook();
+    PREV_EXECUTOR_START_HOOK = pg_sys::ExecutorStart_hook;
+    pg_sys::ExecutorStart_hook = Some(pg_search_executor_start);
 }
 
 #[pg_extern]
@@ -144,64 +143,22 @@ pub mod pg_test {
     }
 }
 
-/// Install query planner hook
-unsafe fn install_planner_hook() {
-    #[allow(static_mut_refs)]
-    if ORIGINAL_PLANNER_HOOK.is_none() {
-        ORIGINAL_PLANNER_HOOK = Some(pg_sys::planner_hook);
-        pg_sys::planner_hook = Some(pg_search_planner_hook);
-    }
-}
-
-/// ParadeDB query planner hook for checking distributed query compatibility
+/// Check plans for distributed query compatibility before they run.
+///
+/// This happens here rather than in a planner hook so that a plain EXPLAIN, which never executes
+/// the plan, can still show it.
 #[pg_guard]
-#[cfg(feature = "cbdb")]
-unsafe extern "C-unwind" fn pg_search_planner_hook(
-    parse: *mut pg_sys::Query,
-    query_string: *const std::os::raw::c_char,
-    cursor_options: i32,
-    bound_params: pg_sys::ParamListInfo,
-    optimizer_options: *mut pg_sys::OptimizerOptions,
-) -> *mut pg_sys::PlannedStmt {
-    // Call original planner
-    #[allow(static_mut_refs)]
-    let planned_stmt = if let Some(Some(original_hook)) = ORIGINAL_PLANNER_HOOK {
-        original_hook(parse, query_string, cursor_options, bound_params, optimizer_options)
-    } else {
-        pg_sys::standard_planner(parse, query_string, cursor_options, bound_params, optimizer_options)
-    };
-
-    // Reject `@@@` evaluated on rows moved by a Motion (skip only for EXPLAIN without ANALYZE)
-    if !should_skip_motion_check(parse) {
-        check_for_motion_nodes(planned_stmt);
+unsafe extern "C-unwind" fn pg_search_executor_start(query_desc: *mut pg_sys::QueryDesc, eflags: i32) {
+    // segments only run slices of plans that the coordinator has already checked
+    if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 == 0 && gucs::is_gp_coordinator() {
+        check_for_motion_nodes((*query_desc).plannedstmt);
     }
 
-    planned_stmt
-}
-
-/// ParadeDB query planner hook for checking distributed query compatibility
-#[pg_guard]
-#[cfg(not(feature = "cbdb"))]
-unsafe extern "C-unwind" fn pg_search_planner_hook(
-    parse: *mut pg_sys::Query,
-    query_string: *const std::os::raw::c_char,
-    cursor_options: i32,
-    bound_params: pg_sys::ParamListInfo,
-) -> *mut pg_sys::PlannedStmt {
-    // Call original planner
     #[allow(static_mut_refs)]
-    let planned_stmt = if let Some(Some(original_hook)) = ORIGINAL_PLANNER_HOOK {
-        original_hook(parse, query_string, cursor_options, bound_params)
-    } else {
-        pg_sys::standard_planner(parse, query_string, cursor_options, bound_params)
-    };
-
-    // Reject `@@@` evaluated on rows moved by a Motion (skip only for EXPLAIN without ANALYZE)
-    if !should_skip_motion_check(parse) {
-        check_for_motion_nodes(planned_stmt);
+    match PREV_EXECUTOR_START_HOOK {
+        Some(prev_hook) => prev_hook(query_desc, eflags),
+        None => pg_sys::standard_ExecutorStart(query_desc, eflags),
     }
-
-    planned_stmt
 }
 
 /// Reject a plan that evaluates a `@@@` condition on rows that a Motion has moved.
@@ -480,41 +437,4 @@ unsafe fn plan_children(plan_node: *mut pg_sys::Plan) -> Vec<*mut pg_sys::Plan> 
     children
 }
 
-/// Check if motion node checking should be skipped based on EXPLAIN analysis
-unsafe fn should_skip_motion_check(parse: *mut pg_sys::Query) -> bool {
-    if parse.is_null() {
-        return false;
-    }
-
-    // Check if this is a utility statement (EXPLAIN is a utility statement)
-    let utility_stmt = (*parse).utilityStmt;
-    if utility_stmt.is_null() || (*utility_stmt).type_ != pg_sys::NodeTag::T_ExplainStmt {
-        return false; // Not an EXPLAIN command, don't skip
-    }
-
-    // Cast to ExplainStmt
-    let explain_stmt = utility_stmt as *mut pg_sys::ExplainStmt;
-    let options = (*explain_stmt).options;
-
-    // Check if ANALYZE option is present
-    if !options.is_null() {
-        let option_list = PgList::<pg_sys::DefElem>::from_pg(options);
-        for option in option_list.iter_ptr() {
-            if !option.is_null() {
-                let defname = (*option).defname;
-                if !defname.is_null() {
-                    let option_name = std::ffi::CStr::from_ptr(defname);
-                    if let Ok(name_str) = option_name.to_str() {
-                        if name_str.eq_ignore_ascii_case("analyze") {
-                            return false; // EXPLAIN ANALYZE needs execution, don't skip motion check
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // This is EXPLAIN without ANALYZE, skip motion check
-    true
-}
 
