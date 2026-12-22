@@ -25,6 +25,11 @@ pub unsafe extern "C-unwind" fn amvacuumcleanup(
     info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    // ANALYZE calls us too, and on CBDB the merge would run synchronously
+    if cfg!(feature = "cbdb") && (*info).analyze_only {
+        return stats;
+    }
+
     let index = PgSearchRelation::open((*(*info).index).rd_id);
     do_merge(&index, MergeStyle::Vacuum).expect("should be able to merge");
     stats

@@ -172,7 +172,17 @@ impl IndexLayerSizes {
 ///
 /// First merge into the smaller layers in the foreground,
 /// then launch a background worker to merge down the larger layers.
+///
+/// On CBDB no background worker is launched: it would inherit `gp_role=execute` from the segment's
+/// postmaster without having a dispatched session, and the server refuses its database connection
+/// ("connections to primary segments are not allowed").  There, VACUUM merges all layers itself and
+/// INSERT only merges the foreground ones, leaving the larger layers for the next VACUUM.
 pub unsafe fn do_merge(index: &PgSearchRelation, style: MergeStyle) -> anyhow::Result<()> {
+    if cfg!(feature = "cbdb") && style == MergeStyle::Vacuum {
+        merge_layers(index, style);
+        return Ok(());
+    }
+
     let merger = SearchIndexMerger::open(MvccSatisfies::Mergeable.directory(index))?;
     let layer_sizes = IndexLayerSizes::from(index);
     let foreground_layers = layer_sizes.foreground();
@@ -210,7 +220,7 @@ pub unsafe fn do_merge(index: &PgSearchRelation, style: MergeStyle) -> anyhow::R
 
     // then launch a background process to merge down the background layers
     // only if we determine that there are enough segments to merge in the background
-    if needs_background_merge || style == MergeStyle::Vacuum {
+    if !cfg!(feature = "cbdb") && (needs_background_merge || style == MergeStyle::Vacuum) {
         try_launch_background_merger(index, style);
     }
 
@@ -273,33 +283,30 @@ extern "C-unwind" fn background_merge(arg: pg_sys::Datum) {
             return;
         }
         let index = index.unwrap();
-        let metadata = MetaPage::open(&index);
-        let layer_sizes = IndexLayerSizes::from(&index);
-
-        if args.merge_style() == MergeStyle::Vacuum {
-            pgrx::debug1!(
-                "{}: merging foreground layers",
-                BackgroundWorker::get_name()
-            );
-
-            let foreground_layers = layer_sizes.foreground();
-            let merge_policy = LayeredMergePolicy::new(foreground_layers);
-            let cleanup_lock = metadata.cleanup_lock_shared();
-            let merge_lock = unsafe { metadata.acquire_merge_lock() };
-            unsafe { merge_index(&index, merge_policy, merge_lock, cleanup_lock, true) };
-        }
-
-        pgrx::debug1!(
-            "{}: merging background layers",
-            BackgroundWorker::get_name()
-        );
-
-        let background_layers = layer_sizes.background();
-        let merge_policy = LayeredMergePolicy::new(background_layers);
-        let cleanup_lock = metadata.cleanup_lock_shared();
-        let merge_lock = unsafe { metadata.acquire_merge_lock() };
-        unsafe { merge_index(&index, merge_policy, merge_lock, cleanup_lock, true) };
+        unsafe { merge_layers(&index, args.merge_style()) };
     });
+}
+
+/// Merge down the background layers, preceded by the foreground layers if we're vacuuming.
+unsafe fn merge_layers(index: &PgSearchRelation, style: MergeStyle) {
+    let metadata = MetaPage::open(index);
+    let layer_sizes = IndexLayerSizes::from(index);
+
+    if style == MergeStyle::Vacuum {
+        pgrx::debug1!("{}: merging foreground layers", index.name());
+
+        let merge_policy = LayeredMergePolicy::new(layer_sizes.foreground());
+        let cleanup_lock = metadata.cleanup_lock_shared();
+        let merge_lock = metadata.acquire_merge_lock();
+        merge_index(index, merge_policy, merge_lock, cleanup_lock, true);
+    }
+
+    pgrx::debug1!("{}: merging background layers", index.name());
+
+    let merge_policy = LayeredMergePolicy::new(layer_sizes.background());
+    let cleanup_lock = metadata.cleanup_lock_shared();
+    let merge_lock = metadata.acquire_merge_lock();
+    merge_index(index, merge_policy, merge_lock, cleanup_lock, true);
 }
 
 #[inline]
